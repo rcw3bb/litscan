@@ -8,7 +8,7 @@ and numeric literals, helping developers spot hard-coded values in source files.
 JavaScript, TypeScript, Java, Go, Gosu, C, C++, C#, Rust, Kotlin, Swift, Scala, Groovy. Dev deps are black, pylint, pytest, and pytest-cov.
 Test: `poetry run pytest --cov=litscan tests --cov-report html`. Format and lint:
 `poetry run black litscan; poetry run pylint litscan`. Quality gates: ≥90% coverage,
-pylint 10/10. Author: Ron Webb (ron@ronella.xyz), version 2.2.1.
+pylint 10/10. Author: Ron Webb (ron@ronella.xyz), version 2.2.2.
 
 ## Tree
 
@@ -49,6 +49,7 @@ pylint 10/10. Author: Ron Webb (ron@ronella.xyz), version 2.2.1.
 - When .env is used, load it with python-dotenv.
 - When you create or discover new files, update the Tree above.
 - 2026-09-12: braincraft 1.3.1's `IgnoreFile` now anchors correctly even when `base_dir` is a file (no longer needs a manual parent-dir workaround in `cli.py`).
+- 2026-12-31: Run `poetry env use` with Python 3.14 first (Poetry may pick 3.15); don't run `poetry sync` locally without asking, as it removes unrelated venv packages.
 
 ## Note-taking
 
