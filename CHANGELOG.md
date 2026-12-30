@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.2.2 - 2026-12-31
+
+### Changed
+
+- Updated runtime dependencies: `click` 8.5.1, `braincraft` 1.3.2, `env-dir-bootstrap` minimum 1.1.0, `tree-sitter` 0.27.0, `tree-sitter-c-sharp` 0.25.1, `tree-sitter-gosu` 0.3.1, `tree-sitter-kotlin` 1.2.0, `tree-sitter-scala` 0.26.15, `tree-sitter-swift` 0.7.6.
+- Updated dev dependencies: `black` 26.12.0, `pylint` 4.2.1, `pytest` 9.2.0.
+- CI workflows now use `actions/checkout@v7` and `actions/setup-python@v7`.
+- `logging.ini` — the file handler now rotates `litscan.log` at 10 MB, keeping 10 backups, with UTF-8 encoding.
+
 ## 2.2.1 - 2026-09-13
 
 ### Changed
