@@ -298,6 +298,42 @@ def test_scan_literals_go_comment_excluded() -> None:
     assert '"real"' in values
 
 
+_DEEP = 3000
+
+
+def _long_chain() -> str:
+    """Return a concatenation that nests the syntax tree far past 1000 levels."""
+    return " + ".join(f'"p{i}"' for i in range(_DEEP))
+
+
+@pytest.mark.parametrize(
+    "language, source",
+    [
+        ("JavaScript", f"var s = {_long_chain()};"),
+        ("Python", f"s = {_long_chain()}"),
+        ("Java", f"class A {{ String s = {_long_chain()}; }}"),
+    ],
+)
+def test_scan_literals_handles_deeply_nested_source(language: str, source: str) -> None:
+    """A valid but deeply nested file is scanned completely and in order."""
+    occurrences = scan_literals(source.encode(), Path("f"), language)
+
+    assert _values(occurrences) == [f'"p{i}"' for i in range(_DEEP)]
+
+
+def test_scan_literals_functions_only_with_deeply_nested_source() -> None:
+    """--functions-only still applies at any depth."""
+    source = f'outside = {_long_chain()}\ndef f():\n    return {_long_chain()} + "in"'
+
+    occurrences = scan_literals(
+        source.encode(), Path("f.py"), "Python", functions_only=True
+    )
+
+    assert len(occurrences) == _DEEP + 1
+    assert occurrences[-1].value == '"in"'
+    assert {o.line for o in occurrences} == {3}
+
+
 # ---------------------------------------------------------------------------
 # Python docstring detection
 # ---------------------------------------------------------------------------

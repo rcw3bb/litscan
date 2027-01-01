@@ -167,6 +167,47 @@ def test_write_outputs_returns_paths(tmp_path: Path) -> None:
     assert all(isinstance(p, Path) for p in written)
 
 
+def test_write_outputs_marks_a_baseline_comparison(tmp_path: Path) -> None:
+    """Both formats must say a baseline was used and show its counts."""
+    group = _make_group('"abc"', 2, ["a.py:1:0"])
+    group["baseline-count"] = 31
+    group["current-count"] = 33
+
+    write_outputs([group], tmp_path, "out", "all", ["src"], baseline_file="<old>.json")
+    data = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+    page = (tmp_path / "out.html").read_text(encoding="utf-8")
+
+    assert data["baseline"] == {"file": "<old>.json"}
+    assert data["findings"][0]["baseline-count"] == 31
+    assert data["findings"][0]["current-count"] == 33
+    assert "Compared with baseline: <code>&lt;old&gt;.json</code>" in page
+    assert "<th>Baseline</th><th>Current</th>" in page
+    assert '<td class="count">31</td><td class="count">33</td>' in page
+    assert "literals above the baseline" in page
+
+
+def test_write_outputs_marks_a_baseline_with_no_findings(tmp_path: Path) -> None:
+    """An empty result must not look like a codebase without literals."""
+    write_outputs([], tmp_path, "out", "all", ["src"], baseline_file="base.json")
+
+    page = (tmp_path / "out.html").read_text(encoding="utf-8")
+    data = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+
+    assert "Compared with baseline: <code>base.json</code>" in page
+    assert data["baseline"] == {"file": "base.json"}
+
+
+def test_write_outputs_without_baseline_adds_nothing(tmp_path: Path) -> None:
+    """Reports made without a baseline keep their existing content."""
+    write_outputs([_make_group("'x'", 1, ["f.py:1:0"])], tmp_path, "out", "all", [])
+
+    page = (tmp_path / "out.html").read_text(encoding="utf-8")
+    data = json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
+
+    assert "baseline" not in data
+    assert "baseline" not in page.lower()
+
+
 def test_write_outputs_defaults_metadata(tmp_path: Path) -> None:
     """write_outputs should default min-count to 0, mode to 'both', literals to []."""
     groups = [_make_group("'x'", 1, ["f.py:1:0"])]

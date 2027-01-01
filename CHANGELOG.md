@@ -1,5 +1,26 @@
 # Changelog
 
+## 3.0.0 - 2027-01-02
+
+### Breaking changes
+
+- A run with findings now exits with `1`. A failed run exits with `3` and an interrupted run with `130` (previously `1`).
+- A file that cannot be read or parsed now fails the run with exit code `3`, instead of only being logged.
+- Invalid parameter values are rejected with exit code `2` before scanning, including ones that were previously accepted and silently ignored: paths that do not exist, empty `--ext` or `--literals`, unsupported `--ext` types, folders in `--output`, `--workers` below 1 and a negative `--min`.
+- Only supported file types are selected. Scanning a folder no longer counts unsupported files or warns about each one.
+
+### Added
+
+- `--write-baseline <file>` records the findings per literal per file.
+- `--baseline <file>` reports, and fails on, only what exceeds a baseline. Reports made this way say so.
+
+### Fixed
+
+- The same file reached through a relative and an absolute path is scanned once.
+- A broken `logging.ini`, `lit_ignore`, `config.ini` or `LITSCAN_CONFIG_DIR` exits with `3` and one line naming it, instead of a traceback.
+- A `--target-list` file saved with a byte order mark is read correctly.
+- Deeply nested source, such as a very long string concatenation, is scanned instead of being skipped.
+
 ## 2.2.2 - 2026-12-31
 
 ### Changed
