@@ -11,14 +11,23 @@ import re
 from collections.abc import Generator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from tree_sitter import Node, Tree  # type: ignore[import-untyped]
 
-from . import LIT_IGNORE_PATH
+from . import LIT_IGNORE_PATH, startup_boundary
 from .parser import parse
 
 _logger = logging.getLogger(__name__)
+
+
+class ScanError(Exception):
+    """A source file could not be parsed, so its literals are unknown.
+
+    Author: Ron Webb
+    Since: 3.0.0
+    """
+
 
 # Maps file extension → tree-sitter language name.
 EXTENSION_TO_LANGUAGE: dict[str, str] = {
@@ -201,7 +210,8 @@ def _load_ignore_patterns(path: Path) -> list[re.Pattern[str]]:
     return patterns
 
 
-_IGNORE_PATTERNS: list[re.Pattern[str]] = _load_ignore_patterns(LIT_IGNORE_PATH)
+with startup_boundary("lit_ignore"):
+    _IGNORE_PATTERNS: list[re.Pattern[str]] = _load_ignore_patterns(LIT_IGNORE_PATH)
 
 
 @dataclass(frozen=True)
@@ -239,37 +249,34 @@ def _is_docstring(node: Node, source_bytes: bytes) -> bool:
     return grandparent is not None and grandparent.type in {"module", "block"}
 
 
-def _walk_literals(
-    node: Node,
-    ctx: _WalkContext,
-    inside_function: bool = False,
-) -> Generator[Node, None, None]:
-    """Recursively walk *node*, yielding each literal :class:`Node`.
+def _walk_literals(node: Node, ctx: _WalkContext) -> Generator[Node, None, None]:
+    """Walk the tree under *node*, yielding each literal :class:`Node` in order.
 
     When *ctx.functions_only* is ``True`` only literals that are descendants of
     a function or method node are yielded.  Python triple-quoted docstrings are
     always excluded.
 
-    Recursion stops when a literal node is matched so that composite literal
+    The walk does not go below a matched literal node, so that composite literal
     nodes (e.g. ``string_start`` / ``string_content`` children of ``string``)
-    are never yielded separately.
+    are never yielded separately.  It uses an explicit stack because valid
+    source can nest deeper than Python's recursion limit.
 
     Author: Ron Webb
     Since: 2.0.0
     """
-    if node.type in ctx.literal_types:
-        if not ctx.functions_only or inside_function:
-            if not (ctx.language == "Python" and _is_docstring(node, ctx.source_bytes)):
-                yield node
-        return
-
-    if ctx.functions_only and not inside_function and node.type in ctx.function_types:
-        for child in node.children:
-            yield from _walk_literals(child, ctx, True)
-        return
-
-    for child in node.children:
-        yield from _walk_literals(child, ctx, inside_function)
+    pending: list[tuple[Node, bool]] = [(node, False)]
+    while pending:
+        current, inside_function = pending.pop()
+        if current.type in ctx.literal_types:
+            wanted = inside_function or not ctx.functions_only
+            if wanted and not (
+                ctx.language == "Python" and _is_docstring(current, ctx.source_bytes)
+            ):
+                yield current
+            continue
+        inside = inside_function or current.type in ctx.function_types
+        # Reversed, so that the first child is popped first.
+        pending.extend((child, inside) for child in reversed(current.children))
 
 
 def scan_literals(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -290,13 +297,16 @@ def scan_literals(  # pylint: disable=too-many-arguments,too-many-positional-arg
     bodies are reported. *mode* selects which literal category is walked:
     ``"string"``, ``"number"``, or ``"both"`` (default).
 
+    Raises :class:`ScanError` when the source cannot be parsed, for example
+    because the language grammar failed to load.
+
     Author: Ron Webb
     Since: 1.0.0
     """
     active = _IGNORE_PATTERNS if ignore_patterns is None else ignore_patterns
     tree: Tree | None = parse(source_bytes, language)
     if tree is None:
-        return []
+        raise ScanError(f"Unable to parse {file_path} as {language}")
 
     ctx = _WalkContext(
         source_bytes=source_bytes,
@@ -379,20 +389,23 @@ def decode_literal(value: str) -> str:
     return value
 
 
-class LiteralGroup(TypedDict):
-    """JSON-serialisable representation of a grouped literal.
+# LiteralGroup and ScanReport use the functional TypedDict syntax because keys such
+# as "run-date" are not valid Python identifiers.
 
-    Author: Ron Webb
-    Since: 1.0.0
-    """
+# JSON-serialisable representation of a grouped literal. The two optional keys are
+# present only when the group was compared with a baseline.
+LiteralGroup = TypedDict(
+    "LiteralGroup",
+    {
+        "count": int,
+        "literal": str,
+        "files": list[str],
+        "baseline-count": NotRequired[int],
+        "current-count": NotRequired[int],
+    },
+)
 
-    count: int
-    literal: str
-    files: list[str]
 
-
-# ScanReport uses the functional TypedDict syntax because "run-date" is not a
-# valid Python identifier.
 ScanReport = TypedDict(
     "ScanReport",
     {
@@ -403,6 +416,7 @@ ScanReport = TypedDict(
         "min-count": int,
         "mode": str,
         "literals": list[str],
+        "baseline": NotRequired[dict[str, str]],
         "findings": list[LiteralGroup],
     },
 )

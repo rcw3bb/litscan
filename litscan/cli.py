@@ -11,12 +11,15 @@ import os
 import sys
 import tempfile
 import uuid
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import click
 from braincraft.ignorefile import IgnoreFile
 from rich.console import Console
+from rich.markup import escape
 from rich.progress import (
     BarColumn,
     MofNCompleteColumn,
@@ -31,14 +34,44 @@ from logenrich import setup_logger
 from . import __version__
 from . import __app_name__ as _APP_NAME
 from . import CONF_DIR
+from . import EXIT_FAILED
 from . import PATH_IGNORE_PATH
+from . import describe_failure
+from . import startup_boundary
+from .baseline import Baseline, compare, count_findings
+from .baseline_file import is_baseline_file, load_baseline, save_baseline
 from .config import Config
-from .reporter import write_outputs
-from .scanner import decode_literal, scan_file
-from .store import SessionStore
+from .reporter import report_paths, write_outputs
+from .scanner import (
+    EXTENSION_TO_LANGUAGE,
+    LiteralGroup,
+    decode_literal,
+    scan_file,
+)
+from .store import SessionStore, check_database
+from .validation import (
+    check_baseline,
+    check_db,
+    check_extensions,
+    check_literals,
+    check_min_count,
+    check_mutually_exclusive,
+    check_output_dir,
+    check_output_name,
+    check_paths,
+    check_target_list,
+    check_workers,
+    check_write_baseline,
+)
 
 _VALID_FORMATS = ("json", "html", "all")
 _VALID_MODES = ("string", "number", "both")
+
+# Exit codes. Invalid parameters exit with 2, which click raises itself, and a
+# failed run with EXIT_FAILED.
+_EXIT_OK = 0
+_EXIT_FINDINGS = 1
+_EXIT_INTERRUPTED = 130
 
 
 def _configure_stream_encoding(stream: object) -> None:
@@ -59,8 +92,11 @@ def _configure_stream_encoding(stream: object) -> None:
 _configure_stream_encoding(sys.stdout)
 _configure_stream_encoding(sys.stderr)
 _console = Console(stderr=True)
-_logger = setup_logger(__name__, conf_dir=CONF_DIR)
-_config = Config()
+with startup_boundary("logging.ini"):
+    _logger = setup_logger(__name__, conf_dir=CONF_DIR)
+with startup_boundary("config.ini"):
+    _config = Config()
+    _config.get_ignore_file()
 
 
 def _parse_extensions(raw: str) -> list[str]:
@@ -101,13 +137,14 @@ def _parse_paths(raw: str) -> list[Path]:
 def _read_target_list(list_file: Path) -> list[Path]:
     """Read one target path per line from *list_file*.
 
-    Blank lines and lines starting with ``#`` are skipped.
+    Blank lines and lines starting with ``#`` are skipped, and a byte order
+    mark is tolerated.
 
     Author: Ron Webb
     Since: 2.2.0
     """
     result: list[Path] = []
-    for line in list_file.read_text(encoding="utf-8").splitlines():
+    for line in list_file.read_text(encoding="utf-8-sig").splitlines():
         stripped = line.strip()
         if stripped and not stripped.startswith("#"):
             result.append(Path(stripped))
@@ -200,9 +237,9 @@ def _walk_unignored(
 def discover_files(
     path: Path, extensions: list[str], ignore: IgnoreFile | None = None
 ) -> list[Path]:
-    """Discover files under *path* that match the given extensions.
+    """Discover the supported files under *path* that match the given extensions.
 
-    When *extensions* is empty every file is included.
+    When *extensions* is empty every supported file type is included.
     Both files and directories are accepted; for a plain file the extension
     filter still applies. When *ignore* is given, matching files are skipped
     and matching directories are pruned from the walk entirely.
@@ -218,9 +255,8 @@ def discover_files(
     else:
         return []
 
-    if not extensions:
-        return candidates
-    return [f for f in candidates if f.suffix.lower() in extensions]
+    wanted = frozenset(extensions or EXTENSION_TO_LANGUAGE)
+    return [f for f in candidates if f.suffix.lower() in wanted]
 
 
 def _run_concurrent_scan(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -230,14 +266,16 @@ def _run_concurrent_scan(  # pylint: disable=too-many-arguments,too-many-positio
     workers: int,
     functions_only: bool = False,
     mode: str = "both",
-) -> None:
+) -> list[Path]:
     """Scan *files* concurrently and store results under *session_id*.
 
-    Displays a live progress bar via the module-level rich console.
+    Displays a live progress bar via the module-level rich console and returns
+    the files that could not be read or parsed.
 
     Author: Ron Webb
     Since: 1.0.0
     """
+    failed: list[Path] = []
     with Progress(
         SpinnerColumn(),
         TextColumn("[progress.description]{task.description}"),
@@ -260,7 +298,147 @@ def _run_concurrent_scan(  # pylint: disable=too-many-arguments,too-many-positio
                     future.result()
                 except Exception as exc:  # pylint: disable=broad-exception-caught
                     _logger.warning("Failed to scan %s: %s", futures[future], exc)
+                    failed.append(futures[future])
                 progress.advance(task)
+    return sorted(failed)
+
+
+def _warn_if_unsupported(target: Path, ignore: IgnoreFile | None) -> None:
+    """Say so when a file named directly has a type litscan cannot scan.
+
+    Author: Ron Webb
+    Since: 3.0.0
+    """
+    if not target.is_file() or target.suffix.lower() in EXTENSION_TO_LANGUAGE:
+        return
+    if ignore is None or not ignore.is_ignored(target):
+        _logger.warning("Unsupported file type, skipping %s", target)
+        _console.print(
+            f"Unsupported file type, skipping {target}",
+            style="yellow",
+            markup=False,
+            soft_wrap=True,
+        )
+
+
+def _collect_files(paths: list[Path], extensions: list[str]) -> list[Path]:
+    """Return the files to scan under every target path, each one once.
+
+    A file reached through different spellings of a path keeps the first one.
+
+    Author: Ron Webb
+    Since: 3.0.0
+    """
+    seen: set[Path] = set()
+    files: list[Path] = []
+
+    with _console.status("[bold cyan]Discovering files\u2026", spinner="dots"):
+        for target_path in paths:
+            ignore = _build_ignore(target_path)
+            _warn_if_unsupported(target_path, ignore)
+            for found_file in discover_files(target_path, extensions, ignore):
+                resolved = found_file.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    files.append(found_file)
+    return files
+
+
+def _filter_groups(
+    groups: list[LiteralGroup], min_count: int, literals_targets: set[str]
+) -> list[LiteralGroup]:
+    """Apply the ``--min`` and ``--literals`` filters to *groups*.
+
+    Author: Ron Webb
+    Since: 3.0.0
+    """
+    groups = [g for g in groups if g["count"] >= min_count]
+    if literals_targets:
+        groups = [
+            g
+            for g in groups
+            if "\n" not in g["literal"]
+            and decode_literal(g["literal"]) in literals_targets
+        ]
+    return groups
+
+
+def _print_summary(
+    groups: list[LiteralGroup], written: list[Path], baseline: str | None
+) -> None:
+    """Log and print how many literals were found and where the reports went.
+
+    *baseline* is the ``--baseline`` value when the run was compared with one.
+
+    Author: Ron Webb
+    Since: 3.0.0
+    """
+    total = sum(g["count"] for g in groups)
+    targets = ", ".join(str(p) for p in written)
+    above = "" if baseline is None else f" above baseline {baseline}"
+    _logger.info(
+        "Found %s literals (%s unique)%s -> %s", total, len(groups), above, targets
+    )
+    _console.print(
+        f"[bold green]\u2713[/bold green] "
+        f"[bold]{total}[/bold] literals "
+        f"([bold]{len(groups)}[/bold] unique){escape(above)} "
+        f"\u2192 {escape(targets)}",
+        soft_wrap=True,
+    )
+
+
+def _report_failures(failed: list[Path]) -> None:
+    """Name the files that could not be scanned.
+
+    Author: Ron Webb
+    Since: 3.0.0
+    """
+    _console.print(
+        f"[red]{len(failed)} file(s) could not be scanned; the results are "
+        "incomplete:[/red]"
+    )
+    for file_path in failed:
+        _console.print(f"  {file_path}", markup=False, soft_wrap=True)
+
+
+@dataclass(frozen=True)
+class _Options:  # pylint: disable=too-many-instance-attributes
+    """The command-line values of one run.
+
+    Author: Ron Webb
+    Since: 3.0.0
+    """
+
+    path: str
+    ext: str | None
+    output: str
+    output_dir: Path
+    fmt: str
+    workers: int
+    db_path: Path
+    functions_only: bool
+    min_count: int
+    mode: str
+    literals: str | None
+    target_list: bool
+    baseline: str | None
+    write_baseline: str | None
+
+
+@dataclass(frozen=True)
+class _Inputs:
+    """The validated inputs of one run.
+
+    Author: Ron Webb
+    Since: 3.0.0
+    """
+
+    extensions: list[str]
+    paths: list[Path]
+    literals: set[str]
+    baseline: Baseline | None
+    write_target: Path | None
 
 
 @click.command()
@@ -270,10 +448,9 @@ def _run_concurrent_scan(  # pylint: disable=too-many-arguments,too-many-positio
 @click.argument("path")
 @click.option(
     "--ext",
-    default="",
     help=(
         "Comma-separated file extensions to include "
-        "(e.g. py,java,js,ts). Omit to scan all files."
+        "(e.g. py,java,js,ts). Omit to scan all supported files."
     ),
 )
 @click.option(
@@ -351,7 +528,6 @@ def _run_concurrent_scan(  # pylint: disable=too-many-arguments,too-many-positio
 )
 @click.option(
     "--literals",
-    default="",
     help=(
         "Semicolon-separated target literal values to restrict the report to "
         "(matched against the decoded, single-line literal value; e.g. "
@@ -369,20 +545,24 @@ def _run_concurrent_scan(  # pylint: disable=too-many-arguments,too-many-positio
         "path list. Blank lines and lines starting with '#' are skipped."
     ),
 )
-def main(  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
-    path: str,
-    ext: str,
-    output: str,
-    output_dir: Path,
-    fmt: str,
-    workers: int,
-    db_path: Path,
-    functions_only: bool,
-    min_count: int,
-    mode: str,
-    literals: str,
-    target_list: bool,
-) -> None:
+@click.option(
+    "--baseline",
+    metavar="FILE",
+    help=(
+        "Baseline file created by --write-baseline. Only findings above it are "
+        "reported and fail the run."
+    ),
+)
+@click.option(
+    "--write-baseline",
+    "write_baseline",
+    metavar="FILE",
+    help=(
+        "Record the findings per literal per file in this JSON baseline file. "
+        "Cannot be combined with --baseline."
+    ),
+)
+def main(**params: Any) -> None:
     """Scan source files for string and numeric literals.
 
     Author: Ron Webb
@@ -391,83 +571,180 @@ def main(  # pylint: disable=too-many-arguments,too-many-positional-arguments,to
     _header = f"{_APP_NAME} v{__version__}"
     _logger.info(_header)
     _console.print(f"[bold]{_header}[/bold]")
-    extensions = _parse_extensions(ext) if ext else []
-    paths = _parse_paths(path)
-    if target_list:
-        if len(paths) != 1 or not paths[0].is_file():
-            raise click.UsageError(
-                "--target-list requires PATH to be a single existing file."
-            )
-        paths = _read_target_list(paths[0])
-    literals_targets = _parse_literals(literals) if literals else set()
-    seen: set[Path] = set()
-    files: list[Path] = []
+    options = _Options(**params)
 
-    with _console.status("[bold cyan]Discovering files\u2026", spinner="dots"):
-        for target_path in paths:
-            ignore = _build_ignore(target_path)
-            for found_file in discover_files(target_path, extensions, ignore):
-                if found_file not in seen:
-                    seen.add(found_file)
-                    files.append(found_file)
+    def _command() -> int:
+        """Validate the options and run the scan.
 
-    if not files:
-        _logger.info("No files found in %s", path)
-        _console.print("[yellow]No files found.[/yellow]")
-        return
+        Author: Ron Webb
+        Since: 3.0.0
+        """
+        inputs = _validate(options, load_baseline, is_baseline_file, check_database)
+        return _run(options, inputs, SessionStore, save_baseline, write_outputs)
 
-    _console.print(f"[bold]Scanning[/bold] {len(files)} file(s)\u2026")
+    raise SystemExit(_guard(_command))
 
-    session_id = str(uuid.uuid4())
-    store = SessionStore(db_path)
-    interrupted = False
-    groups: list[dict[str, object]] = []
-    written: list[Path] = []
+
+def _guard(command: Callable[[], int]) -> int:
+    """Run *command*, turning interrupts and unexpected errors into exit codes.
+
+    Without this both would exit with 1, which means "findings".
+
+    Author: Ron Webb
+    Since: 3.0.0
+    """
     try:
-        _run_concurrent_scan(files, store, session_id, workers, functions_only, mode)
-        groups = store.read_groups(session_id)
-        groups = [g for g in groups if g["count"] >= min_count]
-        if literals_targets:
-            groups = [
-                g
-                for g in groups
-                if "\n" not in g["literal"]
-                and decode_literal(g["literal"]) in literals_targets
-            ]
-        stem = Path(output).stem
-        written = write_outputs(
-            groups,
-            output_dir,
-            stem,
-            fmt,
-            paths_scanned=[str(p) for p in paths],
-            min_count=min_count,
-            mode=mode,
-            literals=sorted(literals_targets),
-        )
+        return command()
+    except click.ClickException:
+        raise
     except KeyboardInterrupt:
-        interrupted = True
         _console.print("[yellow]Scan interrupted by user.[/yellow]")
+        return _EXIT_INTERRUPTED
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        _logger.error("Run failed: %s", type(exc).__name__)
+        _logger.debug("Run failed", exc_info=True)
+        _console.print(
+            f"Run failed: {describe_failure(exc)}", style="red", markup=False
+        )
+        return EXIT_FAILED
+
+
+def _validate(
+    options: _Options,
+    load: Callable[[Path], Baseline],
+    is_baseline: Callable[[Path], bool],
+    check_database_file: Callable[[Path], None],
+) -> _Inputs:
+    """Check the options before anything is scanned or written.
+
+    Author: Ron Webb
+    Since: 3.0.0
+    """
+    check_mutually_exclusive(options.baseline, options.write_baseline)
+    check_workers(options.workers)
+    check_min_count(options.min_count)
+    extensions = _parse_extensions(options.ext or "")
+    check_extensions(options.ext, extensions)
+    literals = _parse_literals(options.literals or "")
+    check_literals(options.literals, literals)
+    check_output_name(options.output)
+    paths = _parse_paths(options.path)
+    if options.target_list:
+        paths = check_target_list(paths, _read_target_list)
+    else:
+        check_paths(paths)
+    check_output_dir(options.output_dir)
+    check_db(options.db_path, check_database_file)
+    reserved = [
+        *report_paths(options.output_dir, Path(options.output).stem, options.fmt),
+        options.db_path,
+    ]
+    baseline = None
+    if options.baseline is not None:
+        baseline = check_baseline(options.baseline, reserved, load)
+    write_target = None
+    if options.write_baseline is not None:
+        write_target = check_write_baseline(
+            options.write_baseline, reserved, is_baseline
+        )
+    return _Inputs(extensions, paths, literals, baseline, write_target)
+
+
+def _scan(
+    files: list[Path],
+    options: _Options,
+    open_store: Callable[[Path], SessionStore],
+) -> tuple[list[LiteralGroup], list[Path]]:
+    """Scan *files* and return the grouped literals and the files that failed.
+
+    Author: Ron Webb
+    Since: 3.0.0
+    """
+    session_id = str(uuid.uuid4())
+    store = open_store(options.db_path)
+    try:
+        failed = _run_concurrent_scan(
+            files,
+            store,
+            session_id,
+            options.workers,
+            options.functions_only,
+            options.mode,
+        )
+        return store.read_groups(session_id), failed
     finally:
         store.delete_session(session_id)
         store.close()
 
-    if interrupted:
-        raise SystemExit(1)
 
-    total = sum(g["count"] for g in groups)
-    _logger.info(
-        "Found %s literals (%s unique) -> %s",
-        total,
-        len(groups),
-        ", ".join(str(p) for p in written),
+def _record_baseline(
+    save: Callable[[Path, dict[str, dict[str, int]]], None],
+    target: Path,
+    groups: list[LiteralGroup],
+) -> None:
+    """Record *groups* as the baseline in *target*.
+
+    Author: Ron Webb
+    Since: 3.0.0
+    """
+    save(target, count_findings(groups, target.parent.resolve()))
+    _console.print(f"Baseline written: {target}", markup=False, soft_wrap=True)
+
+
+def _run(
+    options: _Options,
+    inputs: _Inputs,
+    open_store: Callable[[Path], SessionStore],
+    save: Callable[[Path, dict[str, dict[str, int]]], None],
+    write: Callable[..., list[Path]],
+) -> int:
+    """Scan the requested paths, write the reports and return the exit code.
+
+    Author: Ron Webb
+    Since: 3.0.0
+    """
+    files = _collect_files(inputs.paths, inputs.extensions)
+
+    if not files:
+        _logger.info("No files found in %s", options.path)
+        _console.print("[yellow]No files found.[/yellow]")
+        if options.baseline is not None:
+            _console.print(
+                f"Compared with baseline {options.baseline}: nothing to report.",
+                markup=False,
+                soft_wrap=True,
+            )
+        if inputs.write_target is not None:
+            _record_baseline(save, inputs.write_target, [])
+        return _EXIT_OK
+
+    _console.print(f"[bold]Scanning[/bold] {len(files)} file(s)\u2026")
+    groups, failed = _scan(files, options, open_store)
+    groups = _filter_groups(groups, options.min_count, inputs.literals)
+    if inputs.baseline is not None:
+        groups = compare(groups, inputs.baseline)
+
+    written = write(
+        groups,
+        options.output_dir,
+        Path(options.output).stem,
+        options.fmt,
+        paths_scanned=[str(p) for p in inputs.paths],
+        min_count=options.min_count,
+        mode=options.mode,
+        literals=sorted(inputs.literals),
+        baseline_file=options.baseline,
     )
-    _console.print(
-        f"[bold green]\u2713[/bold green] "
-        f"[bold]{total}[/bold] literals "
-        f"([bold]{len(groups)}[/bold] unique) "
-        f"\u2192 {', '.join(str(p) for p in written)}"
-    )
+    _print_summary(groups, written, options.baseline)
+
+    if failed:
+        _report_failures(failed)
+        if inputs.write_target is not None:
+            _console.print("Baseline not written.", markup=False)
+        return EXIT_FAILED
+    if inputs.write_target is not None:
+        _record_baseline(save, inputs.write_target, groups)
+    return _EXIT_FINDINGS if groups else _EXIT_OK
 
 
 if __name__ == "__main__":

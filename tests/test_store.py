@@ -5,11 +5,45 @@ Since: 1.0.0
 """
 
 from pathlib import Path
+import sqlite3
 
 import pytest
 
 from litscan.scanner import LiteralOccurrence
-from litscan.store import SessionStore
+from litscan.store import SessionStore, check_database, location_file
+
+
+def test_check_database_accepts_missing_empty_and_own_files(tmp_path: Path) -> None:
+    """Anything the session store can use is accepted, and nothing is created."""
+    check_database(tmp_path / "missing.db")
+    assert not (tmp_path / "missing.db").exists()
+
+    (tmp_path / "empty.db").write_bytes(b"")
+    check_database(tmp_path / "empty.db")
+
+    SessionStore(tmp_path / "own.db").close()
+    check_database(tmp_path / "own.db")
+
+
+def test_check_database_rejects_other_files(tmp_path: Path) -> None:
+    """A non-database file or an incompatible table cannot be used."""
+    text_file = tmp_path / "notes.txt"
+    text_file.write_text("not a database " * 100, encoding="utf-8")
+    other = tmp_path / "other.db"
+    connection = sqlite3.connect(other)
+    connection.execute("CREATE TABLE occurrences (id INTEGER)")
+    connection.commit()
+    connection.close()
+
+    for unusable in (text_file, other):
+        with pytest.raises(ValueError):
+            check_database(unusable)
+
+
+def test_location_file_strips_line_and_column() -> None:
+    """A Windows drive letter must stay part of the file path."""
+    assert location_file("C:\\repo\\a.py:12:4") == "C:\\repo\\a.py"
+    assert location_file("src/a.py:1:0") == "src/a.py"
 
 
 def _make_occurrence(value: str, line: int = 1, col: int = 0) -> LiteralOccurrence:

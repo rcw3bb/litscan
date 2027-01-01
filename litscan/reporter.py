@@ -14,7 +14,7 @@ from pathlib import Path
 from . import __version__
 from .scanner import LiteralGroup, ScanReport
 
-_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 
 _CSS = """
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -108,12 +108,14 @@ def _write_json(  # pylint: disable=too-many-arguments,too-many-positional-argum
     min_count: int,
     mode: str,
     literals: list[str],
+    baseline_file: str | None = None,
 ) -> None:
     """Write literal groups as a JSON file.
 
     Author: Ron Webb
     Since: 1.0.0
     """
+    baseline = {} if baseline_file is None else {"baseline": {"file": baseline_file}}
     report: ScanReport = {
         "application": "litscan",
         "version": __version__,
@@ -122,6 +124,7 @@ def _write_json(  # pylint: disable=too-many-arguments,too-many-positional-argum
         "min-count": min_count,
         "mode": mode,
         "literals": literals,
+        **baseline,
         "findings": groups,
     }
     path.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -144,18 +147,23 @@ def _literal_display(literal: str) -> str:
     return display
 
 
-def _build_thead_html() -> str:
+def _build_thead_html(with_baseline: bool = False) -> str:
     """Return the HTML ``<thead>`` element with sortable column headers and an inline filter row.
+
+    *with_baseline* adds the baseline and current count columns.
 
     Author: Ron Webb
     Since: 1.0.0
     """
+    count_headers = "<th>Baseline</th><th>Current</th>" if with_baseline else ""
+    count_filters = "<th></th><th></th>" if with_baseline else ""
     return (
         "    <thead>\n"
         "      <tr>"
         "<th>#</th>"
         '<th class="sortable" onclick="litscanSortBy(0)">Literal<span class="sort-icon"></span></th>'
         '<th class="sortable" onclick="litscanSortBy(1)">Count<span class="sort-icon"></span></th>'
+        f"{count_headers}"
         "<th>Locations</th>"
         "</tr>\n"
         '      <tr class="filter-row">'
@@ -164,9 +172,24 @@ def _build_thead_html() -> str:
         ' oninput="litscanFilter()"></th>'
         '<th><input type="text" id="filter-count" placeholder="e.g. &gt;5"'
         ' oninput="litscanFilter()"></th>'
+        f"{count_filters}"
         "<th></th>"
         "</tr>\n"
         "    </thead>\n"
+    )
+
+
+def _build_baseline_notice(baseline_file: str) -> str:
+    """Return the header notice for a report compared with *baseline_file*.
+
+    Author: Ron Webb
+    Since: 3.0.0
+    """
+    return (
+        '    <p style="background:#ffd666;color:#1a3a5c;border-radius:4px;'
+        'padding:0.5em 0.8em;margin:0.6em 0;opacity:1;font-weight:700">'
+        f"Compared with baseline: <code>{_html.escape(baseline_file)}</code>. "
+        "Only findings above the baseline are shown.</p>\n"
     )
 
 
@@ -180,6 +203,7 @@ def _build_html_scaffold(  # pylint: disable=too-many-arguments,too-many-positio
     min_count: int,
     mode: str,
     literals: list[str],
+    baseline_file: str | None = None,
 ) -> str:
     """Wrap table body and script into a complete HTML document.
 
@@ -188,7 +212,9 @@ def _build_html_scaffold(  # pylint: disable=too-many-arguments,too-many-positio
     Author: Ron Webb
     Since: 1.0.0
     """
-    thead = _build_thead_html()
+    thead = _build_thead_html(baseline_file is not None)
+    notice = "" if baseline_file is None else _build_baseline_notice(baseline_file)
+    above = "" if baseline_file is None else " above the baseline"
     paths_html = "<br>".join(_html.escape(p, quote=False) for p in paths_scanned)
     literals_html = (
         ", ".join(_html.escape(v, quote=False) for v in literals) or "(none)"
@@ -207,13 +233,14 @@ def _build_html_scaffold(  # pylint: disable=too-many-arguments,too-many-positio
         "<body>\n"
         "  <header>\n"
         f"    <h1>LitScan {__version__} Report</h1>\n"
+        f"{notice}"
         f"    <p>Date Run: {run_date}</p>\n"
         f"    <p>Paths scanned: {paths_html}</p>\n"
         f"    <p>Minimum count: {min_count}</p>\n"
         f"    <p>Mode: {_html.escape(mode, quote=False)}</p>\n"
         f"    <p>Target literals: {literals_html}</p>\n"
         "  </header>\n"
-        f'  <p class="summary">Found {total} literals &mdash; {unique} unique</p>\n'
+        f'  <p class="summary">Found {total} literals{above} &mdash; {unique} unique</p>\n'
         '  <div class="table-wrap">\n'
         "  <table>\n"
         f"{thead}"
@@ -236,6 +263,7 @@ def _build_html(  # pylint: disable=too-many-arguments,too-many-positional-argum
     min_count: int,
     mode: str,
     literals: list[str],
+    baseline_file: str | None = None,
 ) -> str:
     """Build an HTML report string for the given literal groups.
 
@@ -252,6 +280,12 @@ def _build_html(  # pylint: disable=too-many-arguments,too-many-positional-argum
         count = group["count"]
         locations = "<br>".join(_html.escape(f, quote=False) for f in group["files"])
         alt = " alt-row" if idx % 2 == 0 else ""
+        totals = ""
+        if baseline_file is not None:
+            totals = (
+                f'<td class="count">{group["baseline-count"]}</td>'
+                f'<td class="count">{group["current-count"]}</td>'
+            )
         rows.append(
             f'      <tr class="data-row{alt}"'
             f' data-idx="{idx}"'
@@ -260,6 +294,7 @@ def _build_html(  # pylint: disable=too-many-arguments,too-many-positional-argum
             f'<td class="row-num">{idx}</td>'
             f'<td class="literal"><code>{literal_display}</code></td>'
             f'<td class="count">{count}</td>'
+            f"{totals}"
             f'<td class="locations">{locations}</td>'
             f"</tr>"
         )
@@ -363,6 +398,7 @@ def _build_html(  # pylint: disable=too-many-arguments,too-many-positional-argum
         min_count,
         mode,
         literals,
+        baseline_file,
     )
 
 
@@ -374,6 +410,7 @@ def _write_html(  # pylint: disable=too-many-arguments,too-many-positional-argum
     min_count: int,
     mode: str,
     literals: list[str],
+    baseline_file: str | None = None,
 ) -> None:
     """Write literal groups as an HTML report file.
 
@@ -381,9 +418,30 @@ def _write_html(  # pylint: disable=too-many-arguments,too-many-positional-argum
     Since: 1.0.0
     """
     path.write_text(
-        _build_html(groups, run_date, paths_scanned, min_count, mode, literals),
+        _build_html(
+            groups,
+            run_date,
+            paths_scanned,
+            min_count,
+            mode,
+            literals,
+            baseline_file,
+        ),
         encoding="utf-8",
     )
+
+
+_WRITERS = {"json": _write_json, "html": _write_html}
+
+
+def report_paths(output_dir: Path, stem: str, fmt: str) -> list[Path]:
+    """Return the report files a run with these options writes.
+
+    Author: Ron Webb
+    Since: 3.0.0
+    """
+    formats = list(_WRITERS) if fmt == "all" else [fmt]
+    return [output_dir / f"{stem}.{name}" for name in formats]
 
 
 def write_outputs(  # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -395,28 +453,29 @@ def write_outputs(  # pylint: disable=too-many-arguments,too-many-positional-arg
     min_count: int = 0,
     mode: str = "both",
     literals: list[str] | None = None,
+    baseline_file: str | None = None,
 ) -> list[Path]:
     """Write output files according to the requested format.
 
+    *baseline_file* names the baseline the groups were compared with, if any.
     Returns the list of paths written.
 
     Author: Ron Webb
     Since: 1.0.0
     """
     output_dir.mkdir(parents=True, exist_ok=True)
-    run_date = datetime.now().strftime(_DATE_FORMAT)
+    run_date = datetime.now().strftime(DATE_FORMAT)
     literals = literals or []
-    written: list[Path] = []
-    if fmt in ("json", "all"):
-        json_path = output_dir / f"{stem}.json"
-        _write_json(
-            groups, json_path, run_date, paths_scanned, min_count, mode, literals
+    written = report_paths(output_dir, stem, fmt)
+    for target in written:
+        _WRITERS[target.suffix[1:]](
+            groups,
+            target,
+            run_date,
+            paths_scanned,
+            min_count,
+            mode,
+            literals,
+            baseline_file,
         )
-        written.append(json_path)
-    if fmt in ("html", "all"):
-        html_path = output_dir / f"{stem}.html"
-        _write_html(
-            groups, html_path, run_date, paths_scanned, min_count, mode, literals
-        )
-        written.append(html_path)
     return written

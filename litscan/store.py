@@ -14,18 +14,22 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from contextlib import closing
 from pathlib import Path
 
 from .scanner import LiteralGroup, LiteralOccurrence
 
+_COLUMN_TYPES = {
+    "session_id": "TEXT",
+    "file_path": "TEXT",
+    "line": "INTEGER",
+    "col": "INTEGER",
+    "value": "TEXT",
+}
 _CREATE_TABLE = (
     "CREATE TABLE IF NOT EXISTS occurrences ("
-    "    session_id TEXT NOT NULL,"
-    "    file_path  TEXT NOT NULL,"
-    "    line       INTEGER NOT NULL,"
-    "    col        INTEGER NOT NULL,"
-    "    value      TEXT NOT NULL"
-    ")"
+    + ", ".join(f"{name} {kind} NOT NULL" for name, kind in _COLUMN_TYPES.items())
+    + ")"
 )
 _CREATE_INDEX = "CREATE INDEX IF NOT EXISTS idx_session ON occurrences (session_id)"
 _INSERT = (
@@ -43,6 +47,38 @@ _DELETE_SESSION = "DELETE FROM occurrences WHERE session_id = ?"
 
 # Separator used inside GROUP_CONCAT; must not appear in file paths or loc strings.
 _LOC_SEP = "|||"
+
+
+def location_file(location: str) -> str:
+    """Return the file path of a ``path:line:column`` *location*.
+
+    The format is produced by ``_SELECT_GROUPS`` above.
+
+    Author: Ron Webb
+    Since: 3.0.0
+    """
+    return location.rsplit(":", 2)[0]
+
+
+def check_database(db_path: Path) -> None:
+    """Check that an existing file at *db_path* can serve as the scratch database.
+
+    A missing file is fine and is not created. Raises :class:`ValueError` for a
+    file that is not a SQLite database or holds an incompatible table.
+
+    Author: Ron Webb
+    Since: 3.0.0
+    """
+    if not db_path.exists():
+        return
+    try:
+        with closing(sqlite3.connect(db_path)) as connection:
+            rows = connection.execute("PRAGMA table_info(occurrences)").fetchall()
+    except sqlite3.Error as exc:
+        raise ValueError("not a usable SQLite database") from exc
+    columns = {row[1] for row in rows}
+    if columns and not columns >= _COLUMN_TYPES.keys():
+        raise ValueError("the occurrences table is incompatible")
 
 
 class SessionStore:
